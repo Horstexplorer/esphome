@@ -247,10 +247,13 @@ IPA_SENSORS = (
 
 
 def test_registered_ipa_capabilities() -> None:
-    """Only drivers with all required upstream IPA options may opt in."""
-    assert {name for name, sensor in SENSORS.items() if sensor.ipa is not None} == set(
-        IPA_SENSORS
-    )
+    """Built-in IPA capability remains pinned; sensor overrides are explicit."""
+    assert {
+        name
+        for name, sensor in SENSORS.items()
+        if sensor.ipa is not None and sensor.idf_builtin
+    } == set(IPA_SENSORS)
+    assert SENSORS["OV02C10"].ipa.kconfig_prefix == "CONFIG_CAMERA_OV5647"
 
 
 @pytest.mark.parametrize("sensor", IPA_SENSORS)

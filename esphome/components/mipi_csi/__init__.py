@@ -46,10 +46,22 @@ from .const import (
     CONF_SENSOR_DRIVER,
     CONF_VERTICAL_FLIP,
 )
-from .sensors import SENSOR_FORMATS, SENSORS, format_resolution, sensor_formats
+from .sensors import (
+    SENSOR_FORMATS,
+    SENSORS,
+    SensorConfig,
+    SensorDefinition,
+    SensorMode,
+    format_resolution,
+    load_sensor_models,
+    sensor_formats,
+)
+
+load_sensor_models()
 
 DOMAIN = "mipi_csi"
 CODEOWNERS = ["@Horstexplorer"]
+CONF_SENSOR_OPTIONS = "sensor_options"
 
 DEPENDENCIES = ["esp32", "i2c", "psram"]
 AUTO_LOAD = ["camera"]
@@ -117,6 +129,87 @@ def _resolve_sensor(config: ConfigType) -> ConfigType:
     return config
 
 
+def _validate_sensor_options(config: ConfigType) -> ConfigType:
+    sensor = config[CONF_SENSOR]
+    definition = SENSORS.get(sensor)
+    supplied = config.get(CONF_SENSOR_OPTIONS, {})
+    if definition is None or definition.idf_builtin:
+        if supplied:
+            raise cv.Invalid(
+                f"Sensor '{sensor}' does not define options",
+                path=[CONF_SENSOR_OPTIONS],
+            )
+        config[CONF_SENSOR_OPTIONS] = {}
+        return config
+
+    options = {option.name: option for option in definition.options}
+    unknown = set(supplied) - set(options)
+    if unknown:
+        raise cv.Invalid(
+            f"Unknown {sensor} sensor options: {', '.join(sorted(unknown))}",
+            path=[CONF_SENSOR_OPTIONS],
+        )
+
+    values = {}
+    for name, option in options.items():
+        value = supplied.get(name, option.default)
+        if name not in supplied and option.resolutions:
+            resolution = config.get(CONF_RESOLUTION)
+            if resolution is not None:
+                value = next(
+                    (
+                        option_value
+                        for option_value, width, height in option.resolutions
+                        if (width, height) == tuple(resolution)
+                    ),
+                    value,
+                )
+        if type(value) is not type(option.default):
+            raise cv.Invalid(
+                f"Option '{name}' must be a {type(option.default).__name__}",
+                path=[CONF_SENSOR_OPTIONS, name],
+            )
+        if option.choices and value not in option.choices:
+            raise cv.Invalid(
+                f"Option '{name}' must be one of: {', '.join(map(str, option.choices))}",
+                path=[CONF_SENSOR_OPTIONS, name],
+            )
+        if option.minimum is not None and value < option.minimum:
+            raise cv.Invalid(
+                f"Option '{name}' must be at least {option.minimum}",
+                path=[CONF_SENSOR_OPTIONS, name],
+            )
+        if option.maximum is not None and value > option.maximum:
+            raise cv.Invalid(
+                f"Option '{name}' must be at most {option.maximum}",
+                path=[CONF_SENSOR_OPTIONS, name],
+            )
+        if (
+            option.resolutions
+            and (resolution := config.get(CONF_RESOLUTION)) is not None
+        ):
+            dimensions = {
+                option_value: (width, height)
+                for option_value, width, height in option.resolutions
+            }.get(value)
+            if dimensions is not None and dimensions != tuple(resolution):
+                raise cv.Invalid(
+                    f"Option '{name}' selects {dimensions[0]}x{dimensions[1]}, "
+                    f"which does not match resolution {resolution[0]}x{resolution[1]}",
+                    path=[CONF_SENSOR_OPTIONS, name],
+                )
+        values[name] = value
+    for source, source_value, target, required_value in definition.option_constraints:
+        if values[source] == source_value and values[target] != required_value:
+            raise cv.Invalid(
+                f"Option '{source}' set to {source_value!r} requires "
+                f"'{target}' to be {required_value!r}",
+                path=[CONF_SENSOR_OPTIONS, target],
+            )
+    config[CONF_SENSOR_OPTIONS] = values
+    return config
+
+
 def _validate_resolution(config: ConfigType) -> ConfigType:
     if (resolution := config.get(CONF_RESOLUTION)) is None:
         return config
@@ -175,11 +268,126 @@ def _request_high_performance_networking(config: ConfigType) -> ConfigType:
     return config
 
 
+def _select_sensor_mode(config: ConfigType, sensor: SensorConfig) -> SensorMode:
+    options = config[CONF_SENSOR_OPTIONS]
+    resolution = config.get(CONF_RESOLUTION)
+    modes = [
+        mode
+        for mode in sensor.modes
+        if all(options[name] == value for name, value in mode.option_values)
+        and (resolution is None or (mode.width, mode.height) == tuple(resolution))
+    ]
+    if len(modes) != 1:
+        raise cv.Invalid(
+            f"Sensor options and resolution select {len(modes)} sensor modes"
+        )
+    return modes[0]
+
+
+def _sensor_driver_cpp(config: ConfigType, definition: SensorDefinition) -> str:
+    """Generate immutable C++ data and a detect-section adapter from Python metadata."""
+    sensor = definition.sensor_config
+    assert sensor is not None
+    selected_mode = _select_sensor_mode(config, sensor)
+    prefix = f"mipi_csi_{config[CONF_SENSOR].lower()}"
+    options = config[CONF_SENSOR_OPTIONS]
+    lines: list[str] = []
+
+    def add_register_array(
+        name: str, registers: tuple[tuple[int, int], ...]
+    ) -> tuple[str, str]:
+        if not registers:
+            return "nullptr", "0"
+        lines.append(f"static const esphome::mipi_csi::SensorRegister {name}[] = {{")
+        lines.extend(
+            f"  {{0x{address:04x}, 0x{value:02x}}}," for address, value in registers
+        )
+        lines.append("};")
+        return name, str(len(registers))
+
+    stream_on, stream_on_count = add_register_array(
+        f"{prefix}_stream_on", sensor.stream_on_registers
+    )
+    stream_off, stream_off_count = add_register_array(
+        f"{prefix}_stream_off", sensor.stream_off_registers
+    )
+    mode_registers, mode_register_count = add_register_array(
+        f"{prefix}_mode_registers", selected_mode.registers
+    )
+    crop_registers, crop_register_count = add_register_array(
+        f"{prefix}_crop_registers", selected_mode.crop_registers
+    )
+
+    isp = selected_mode.isp
+    isp_values = (
+        (
+            "true",
+            str(isp.pixel_clock_hz),
+            str(isp.vertical_total_size),
+            str(isp.horizontal_total_size),
+            str(isp.line_time_ns),
+            str(isp.default_gain),
+            str(isp.default_exposure),
+            isp.bayer_type,
+        )
+        if isp is not None
+        else ("false", "0", "0", "0", "0", "0", "0", "0")
+    )
+    lines.extend(
+        (
+            f"static const esphome::mipi_csi::SensorMode {prefix}_modes[] = {{",
+            "  {",
+            f"    {json.dumps(selected_mode.name)}, ESP_CAM_SENSOR_PIXFORMAT_{selected_mode.pixel_format},",
+            f"    {selected_mode.width}, {selected_mode.height}, {selected_mode.fps}, {selected_mode.xclk_hz},",
+            (
+                f"    {selected_mode.mipi_clock_hz}, {selected_mode.lane_count}, "
+                f"{'true' if selected_mode.line_sync_enabled else 'false'},"
+            ),
+            f"    {mode_registers}, {mode_register_count}, {crop_registers}, {crop_register_count},",
+            f"    {', '.join(isp_values)}",
+            "  },",
+            "};",
+            f"static const esphome::mipi_csi::SensorConfig {prefix}_config = {{",
+            f"  {json.dumps(config[CONF_SENSOR])}, 0x{sensor.sccb_address:02x}, 0x{sensor.product_id:04x},",
+            f"  0x{sensor.product_id_high_register:04x}, 0x{sensor.product_id_low_register:04x},",
+            f"  0x{sensor.software_reset_register:04x}, 0x{sensor.software_reset_value:02x},",
+            f"  {stream_on}, {stream_on_count}, {stream_off}, {stream_off_count},",
+            (
+                f"  0x{sensor.horizontal_mirror_register:04x}, {sensor.horizontal_mirror_bit}, "
+                f"{'true' if options.get('horizontal_mirror', False) else 'false'},"
+            ),
+            (
+                f"  0x{sensor.vertical_flip_register:04x}, {sensor.vertical_flip_bit}, "
+                f"{'true' if options.get('vertical_flip', False) else 'false'},"
+            ),
+            (
+                f"  0x{sensor.horizontal_offset_register:04x}, "
+                f"0x{(sensor.horizontal_offset_mirrored if options.get('horizontal_mirror', False) else sensor.horizontal_offset_normal):02x},"
+            ),
+            (
+                f"  0x{sensor.vertical_offset_register:04x}, "
+                f"0x{(sensor.vertical_offset_flipped if options.get('vertical_flip', False) else sensor.vertical_offset_normal):02x},"
+            ),
+            f"  {prefix}_modes, 1,",
+            "};",
+            f"ESP_CAM_SENSOR_DETECT_FN({prefix}_detect, ESP_CAM_SENSOR_MIPI_CSI, 0x{sensor.sccb_address:02x}) {{",
+            "  auto *sensor_config = static_cast<esp_cam_sensor_config_t *>(config);",
+            "  sensor_config->sensor_port = ESP_CAM_SENSOR_MIPI_CSI;",
+            f"  return esphome::mipi_csi::SensorDriver::detect(sensor_config, &{prefix}_config);",
+            "}",
+        )
+    )
+    return "\n".join(lines)
+
+
 CONFIG_SCHEMA = cv.All(
     cv.ENTITY_BASE_SCHEMA.extend(
         {
             cv.GenerateID(): cv.declare_id(MipiCsiCamera),
             cv.Required(CONF_SENSOR): validate_sensor,
+            cv.Optional(CONF_SENSOR_OPTIONS, default={}): cv.Schema(
+                {}, extra=cv.ALLOW_EXTRA
+            ),
             cv.Optional(CONF_SENSOR_DRIVER): cv.one_of(*SENSORS, upper=True),
             cv.Optional(CONF_RESOLUTION): cv.dimensions,
             cv.Optional(CONF_IPA_CONFIGURATION_FILE): cv.string_strict,
@@ -216,6 +424,7 @@ CONFIG_SCHEMA = cv.All(
         }
     ).extend(cv.COMPONENT_SCHEMA),
     _resolve_sensor,
+    _validate_sensor_options,
     _validate_resolution,
     _validate_ipa_configuration,
     _request_high_performance_networking,
@@ -272,6 +481,13 @@ _CALLBACK_AUTOMATIONS = (
 
 async def to_code(config: ConfigType) -> None:
     cg.add_define("USE_CAMERA")
+    definition = SENSORS.get(config[CONF_SENSOR])
+    if definition is not None and definition.sensor_config is not None:
+        cg.add_global(
+            cg.RawStatement('#include "esphome/components/mipi_csi/sensor_driver.h"')
+        )
+        cg.add_global(cg.RawStatement("#include <esp_cam_sensor_detect.h>"))
+        cg.add_global(cg.RawStatement(_sensor_driver_cpp(config, definition)))
     fourcc, jpeg_input, sub_sample, bytes_per_pixel, sensor_format = PIXEL_FORMATS[
         config[CONF_PIXEL_FORMAT]
     ]
@@ -339,8 +555,8 @@ def _add_idf_config(config: ConfigType) -> None:
     add_idf_component(name="espressif/esp_ipa", ref="2.5.0")
 
     sensor = config[CONF_SENSOR]
-    # A sensor whose driver comes from another IDF component brings its own Kconfig.
-    if sensor in SENSOR_FORMATS:
+    definition = SENSORS.get(sensor)
+    if definition is not None and definition.idf_builtin:
         add_idf_sdkconfig_option(f"CONFIG_CAMERA_{sensor}", True)
         for fmt in sensor_formats(sensor, config.get(CONF_RESOLUTION)):
             add_idf_sdkconfig_option(f"CONFIG_CAMERA_{sensor}_MIPI_{fmt}", True)
@@ -351,6 +567,7 @@ def _add_idf_config(config: ConfigType) -> None:
         ipa = SENSORS[sensor].ipa
         assert ipa is not None  # Verified by the configuration validator.
         prefix = ipa.kconfig_prefix
+        add_idf_sdkconfig_option(prefix, True)
         add_idf_sdkconfig_option(f"{prefix}_DEFAULT_IPA_JSON_CONFIGURATION_FILE", False)
         add_idf_sdkconfig_option(
             f"{prefix}_CUSTOMIZED_IPA_JSON_CONFIGURATION_FILE", True
